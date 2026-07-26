@@ -144,11 +144,15 @@ class SlideshowManager(private val context: Context) {
         }
 
         // 2. 只探尺寸，不解码像素——防 OOM 第一道闸
+        // 注意：inJustDecodeBounds 模式下 decodeStream 恒返回 null（只填充 bounds），
+        // 不能把它的返回值当成功与否的判据，只能看 bounds.outWidth/outHeight
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, bounds)
-        } ?: return null
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val boundsStream = context.contentResolver.openInputStream(uri) ?: return null
+        boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            Log.w(TAG, "无法解析图片尺寸: $uri")
+            return null
+        }
 
         // 3. 计算降采样倍率
         var sample = 1

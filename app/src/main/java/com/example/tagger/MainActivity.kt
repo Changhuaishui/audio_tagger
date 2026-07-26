@@ -35,7 +35,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // 版本标记 - 用于验证新版本正在运行
-        const val VERSION_TAG = "v0726a_back_nav_slideshow"
+        const val VERSION_TAG = "v0726b_fix_slideshow_import"
         private const val TAG = "MainActivity"
     }
 

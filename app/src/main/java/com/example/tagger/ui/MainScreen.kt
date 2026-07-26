@@ -316,7 +316,7 @@ fun MainScreen(
                 LargeTopAppBar(
                     title = {
                         Text(
-                            "音乐标签 [v0726a]", // 版本标记 - 手势返回分层 + 歌曲幻灯片
+                            "音乐标签 [v0726b]", // 版本标记 - 修复幻灯片图片导入失败
                             style = MaterialTheme.typography.displaySmall
                         )
                     },
