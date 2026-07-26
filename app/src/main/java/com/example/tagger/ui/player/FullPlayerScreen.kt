@@ -8,6 +8,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
@@ -25,6 +26,9 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.ShuffleOn
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Slideshow
+import androidx.compose.material.icons.outlined.Wallpaper
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,17 +46,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import com.example.tagger.model.AudioMetadata
 import com.example.tagger.model.CoverArt
+import com.example.tagger.model.SlideshowConfig
+import com.example.tagger.model.SlideshowDisplayMode
+import com.example.tagger.model.SlideshowImage
 
 /**
  * 获取用于显示的 Bitmap（优先 coverArt，其次 cover 模型）
@@ -82,6 +92,11 @@ private fun blurRenderEffect(radius: Float = 80f): androidx.compose.ui.graphics.
  * @param onToggleShuffle 切换随机
  * @param onCycleRepeat 切换循环
  * @param onOpenQueue 打开播放队列
+ * @param slideshowConfig 当前歌曲的幻灯片配置，无则为 null
+ * @param slideshowMode 显示模式（沉浸式幻灯片 / 经典封面轮播）
+ * @param loadSlideBitmap 按需解码幻灯片图片
+ * @param onToggleSlideshowMode 切换显示模式
+ * @param onOpenSlideshowManage 打开幻灯片管理弹窗
  */
 @Composable
 fun FullPlayerScreen(
@@ -95,11 +110,33 @@ fun FullPlayerScreen(
     onCycleRepeat: () -> Unit,
     onOpenQueue: () -> Unit = {},
     onSeekToItem: (Int) -> Unit = {},
+    slideshowConfig: SlideshowConfig? = null,
+    slideshowMode: SlideshowDisplayMode = SlideshowDisplayMode.CLASSIC,
+    loadSlideBitmap: suspend (SlideshowImage, Int, Int) -> Bitmap? = { _, _, _ -> null },
+    onToggleSlideshowMode: () -> Unit = {},
+    onOpenSlideshowManage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentItem = playerState.currentItem
     val playlist = playerState.playlist
     val currentIndex = playerState.currentIndex
+
+    // 幻灯片可用性与最终生效的显示模式
+    val slideshowImages = slideshowConfig?.takeIf { it.isUsable }?.images ?: emptyList()
+    val hasSlideshow = slideshowImages.isNotEmpty()
+    val isImmersive = hasSlideshow && slideshowMode == SlideshowDisplayMode.IMMERSIVE
+
+    // 由播放位置推导当前图片下标：先算出一个 Int 再往下传，
+    // 这样进度每 500ms 刷新时 SlideshowBackground 因参数未变而被整体跳过
+    val slideIndex = if (hasSlideshow) {
+        SlideshowTimeline.indexAt(
+            positionMs = playerState.currentPosition,
+            durationMs = playerState.duration,
+            timing = slideshowConfig!!.timing,
+            intervalMs = slideshowConfig.intervalMs,
+            count = slideshowImages.size
+        )
+    } else 0
 
     // 封面轮播状态
     val pagerState = rememberPagerState(
@@ -114,9 +151,13 @@ fun FullPlayerScreen(
         }
     }
 
-    // 滑动 pager 后切歌（手指释放后）
-    LaunchedEffect(pagerState.settledPage) {
-        if (pagerState.settledPage != currentIndex && pagerState.settledPage in playlist.indices) {
+    // 滑动 pager 后切歌（手指释放后）。
+    // 沉浸模式下 pager 不在组合树里，必须屏蔽，否则会用残留的 settledPage 误切歌。
+    LaunchedEffect(pagerState.settledPage, isImmersive) {
+        if (!isImmersive &&
+            pagerState.settledPage != currentIndex &&
+            pagerState.settledPage in playlist.indices
+        ) {
             onSeekToItem(pagerState.settledPage)
         }
     }
@@ -130,12 +171,16 @@ fun FullPlayerScreen(
         CoverArtPaletteExtractor.extract(coverBitmap)
     }
 
+    // 沉浸模式下横向拖动切歌（补上被 pager 让位的手势）
+    val swipeThresholdPx = with(LocalDensity.current) { 80.dp.toPx() }
+    var dragAccumulator by remember { mutableFloatStateOf(0f) }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 模糊背景层（原图 + blur renderEffect）
+        // 模糊背景层（原图 + blur renderEffect）——始终渲染，作为幻灯片加载失败时的兜底
         coverBitmap?.let { bitmap ->
             Image(
                 bitmap = bitmap.asImageBitmap(),
@@ -153,11 +198,50 @@ fun FullPlayerScreen(
             )
         }
 
-        // 暗色遮罩
+        // 沉浸式幻灯片层，叠在模糊封面之上
+        if (isImmersive) {
+            SlideshowBackground(
+                images = slideshowImages,
+                index = slideIndex,
+                loadBitmap = loadSlideBitmap,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(playlist.size) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                when {
+                                    dragAccumulator <= -swipeThresholdPx -> onPlayNext()
+                                    dragAccumulator >= swipeThresholdPx -> onPlayPrevious()
+                                }
+                                dragAccumulator = 0f
+                            },
+                            onDragCancel = { dragAccumulator = 0f }
+                        ) { _, dragAmount ->
+                            dragAccumulator += dragAmount
+                        }
+                    }
+            )
+        }
+
+        // 暗色遮罩：经典模式用纯色，沉浸模式用上下深、中间浅的渐变，
+        // 既保住顶部按钮与底部控制区的可读性，又让幻灯片中段透出来
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f))
+                .then(
+                    if (isImmersive) {
+                        Modifier.background(
+                            Brush.verticalGradient(
+                                0f to Color.Black.copy(alpha = 0.60f),
+                                0.30f to Color.Black.copy(alpha = 0.15f),
+                                0.70f to Color.Black.copy(alpha = 0.45f),
+                                1f to Color.Black.copy(alpha = 0.80f)
+                            )
+                        )
+                    } else {
+                        Modifier.background(Color.Black.copy(alpha = 0.55f))
+                    }
+                )
         )
 
         // 内容区
@@ -186,18 +270,48 @@ fun FullPlayerScreen(
                     )
                 }
 
-                IconButton(onClick = onOpenQueue) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                        contentDescription = "播放队列",
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 幻灯片管理
+                    IconButton(onClick = onOpenSlideshowManage) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = "幻灯片",
+                            tint = if (hasSlideshow) playerColors.accentColor else Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+
+                    // 显示模式切换（仅在有幻灯片时出现）
+                    if (hasSlideshow) {
+                        IconButton(onClick = onToggleSlideshowMode) {
+                            Icon(
+                                imageVector = if (isImmersive) {
+                                    Icons.Outlined.Wallpaper
+                                } else {
+                                    Icons.Outlined.Slideshow
+                                },
+                                contentDescription = if (isImmersive) "切换到封面轮播" else "切换到沉浸幻灯片",
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(onClick = onOpenQueue) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = "播放队列",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
 
-            // 封面轮播
-            if (playlist.isNotEmpty()) {
+            // 封面轮播：沉浸模式让位给全屏幻灯片，只留出空白让信息区下沉
+            if (isImmersive) {
+                Spacer(modifier = Modifier.weight(1f))
+            } else if (playlist.isNotEmpty()) {
                 HorizontalPager(
                     state = pagerState,
                     pageSize = PageSize.Fixed(280.dp),

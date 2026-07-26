@@ -5,15 +5,8 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- 歌曲幻灯片图片体积可能很大，不进云备份 -->
+        <exclude domain="file" path="slideshows/" />
     </cloud-backup>
-    <!--
-    <device-transfer>
-        <include .../>
-        <exclude .../>
-    </device-transfer>
-    -->
+    <!-- 换机传输保留幻灯片图片，故 device-transfer 不做排除 -->
 </data-extraction-rules>

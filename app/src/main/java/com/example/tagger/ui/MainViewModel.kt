@@ -14,6 +14,7 @@ import com.example.tagger.core.FileNameOptimizer
 import com.example.tagger.core.FileNameProcessor
 import com.example.tagger.core.SensitiveCheckResult
 import com.example.tagger.core.SensitiveWordChecker
+import com.example.tagger.core.SlideshowManager
 import com.example.tagger.core.TagEditor
 import com.example.tagger.core.WriteResult
 import com.example.tagger.core.smart.SmartReplacer
@@ -77,6 +78,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val fileNameOptimizer = FileNameOptimizer(sensitiveChecker, smartReplacer)
     private val preferencesRepository = UserPreferencesRepository(application)
     private val fileNameProcessor = FileNameProcessor(preferencesRepository)
+    private val slideshowManager = SlideshowManager(application)
 
     private val _uiState = MutableStateFlow(MainUiState())
 
@@ -99,6 +101,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 已通过 MediaStore.createWriteRequest() 获得写权限的 URI（内存缓存） */
     private val grantedMediaStoreUris = mutableSetOf<Uri>()
+
+    /**
+     * 重命名文件，并在 uri 发生变化时同步迁移该歌曲绑定的幻灯片。
+     *
+     * MediaStore 重命名路径成功后 uri 不变（幻灯片天然跟着走）；
+     * File.renameTo 与 DocumentsContract 两条路径会换 uri，必须迁移，
+     * 否则用户优化完违禁词文件名，幻灯片就"丢"了。
+     *
+     * 所有重命名调用都应走这里，而不是直接调 tagEditor.renameFile。
+     */
+    private suspend fun renameFileAndMigrateSlideshow(uri: Uri, newName: String): RenameResult {
+        val result = withContext(Dispatchers.IO) { tagEditor.renameFile(uri, newName) }
+        if (result is RenameResult.Success && result.newUri != uri) {
+            val oldKey = slideshowManager.songKey(uri)
+            val newKey = slideshowManager.songKey(result.newUri)
+            if (slideshowManager.migrateKey(oldKey, newKey)) {
+                preferencesRepository.migrateSlideshowKey(oldKey, newKey, result.newUri.toString())
+            }
+        }
+        return result
+    }
 
     /**
      * 加载选中的音频文件（自动去重，根据 filePath 检查）
@@ -244,9 +267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // 如果文件名变更，先重命名
             if (fileNameChanged) {
-                val renameResult = withContext(Dispatchers.IO) {
-                    tagEditor.renameFile(item.uri, item.displayName)
-                }
+                val renameResult = renameFileAndMigrateSlideshow(item.uri, item.displayName)
                 when (renameResult) {
                     is RenameResult.Success -> {
                         currentUri = renameResult.newUri
@@ -536,9 +557,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         continue
                     }
 
-                    val renameResult = withContext(Dispatchers.IO) {
-                        tagEditor.renameFile(item.uri, result.optimizedName)
-                    }
+                    val renameResult = renameFileAndMigrateSlideshow(item.uri, result.optimizedName)
 
                     when (renameResult) {
                         is RenameResult.Success -> {
@@ -659,9 +678,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         result.optimizedName
                     }
 
-                    val renameResult = withContext(Dispatchers.IO) {
-                        tagEditor.renameFile(item.uri, newDisplayName)
-                    }
+                    val renameResult = renameFileAndMigrateSlideshow(item.uri, newDisplayName)
 
                     when (renameResult) {
                         is RenameResult.Success -> {
@@ -780,9 +797,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         continue
                     }
 
-                    val renameResult = withContext(Dispatchers.IO) {
-                        tagEditor.renameFile(item.uri, result.optimizedName)
-                    }
+                    val renameResult = renameFileAndMigrateSlideshow(item.uri, result.optimizedName)
 
                     when (renameResult) {
                         is RenameResult.Success -> {
@@ -1117,9 +1132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true)
 
-            val result = withContext(Dispatchers.IO) {
-                tagEditor.renameFile(item.uri, item.correctedDisplayName)
-            }
+            val result = renameFileAndMigrateSlideshow(item.uri, item.correctedDisplayName)
 
             when (result) {
                 is RenameResult.Success -> {
@@ -1683,9 +1696,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     // 执行重命名
-                    val renameResult = withContext(Dispatchers.IO) {
-                        tagEditor.renameFile(item.uri, newFileName)
-                    }
+                    val renameResult = renameFileAndMigrateSlideshow(item.uri, newFileName)
 
                     when (renameResult) {
                         is RenameResult.Success -> {

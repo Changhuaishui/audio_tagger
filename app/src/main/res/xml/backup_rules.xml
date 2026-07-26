@@ -6,8 +6,6 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- 歌曲幻灯片图片体积可能很大，不进云备份（配置索引在 DataStore 里，仍会备份） -->
+    <exclude domain="file" path="slideshows/" />
 </full-backup-content>

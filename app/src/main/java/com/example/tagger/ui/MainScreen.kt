@@ -1,6 +1,7 @@
 ﻿package com.example.tagger.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,13 +44,20 @@ import com.example.tagger.ui.theme.AppPrimaryColor
 import com.example.tagger.ui.theme.AppleGray1
 import com.example.tagger.ui.theme.AppleGray5
 import com.example.tagger.ui.theme.AppleGray6
+import com.example.tagger.model.SlideshowImage
 import com.example.tagger.ui.player.FullPlayerScreen
 import com.example.tagger.ui.player.MiniPlayer
 import com.example.tagger.ui.player.PlayerUiState
 import com.example.tagger.ui.player.PlaybackQueueSheet
+import com.example.tagger.ui.player.SlideshowManageSheet
+import com.example.tagger.ui.player.SlideshowUiState
+import com.example.tagger.model.SlideshowTiming
 import com.example.tagger.ui.video.ExtractionProgressDialog
 import com.example.tagger.ui.video.FormatSelectorSheet
 import com.example.tagger.ui.video.VideoUiState
+
+/** 返回栈图层：visible 为 true 时由 onBack 消费系统返回事件 */
+private class BackLayer(val visible: Boolean, val onBack: () -> Unit)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,7 +139,23 @@ fun MainScreen(
     onToggleShuffle: () -> Unit = {},
     onCycleRepeat: () -> Unit = {},
     onSeekToItem: (Int) -> Unit = {},
-    onRemoveFromQueue: (Int) -> Unit = {}
+    onRemoveFromQueue: (Int) -> Unit = {},
+    // 歌曲幻灯片
+    slideshowState: SlideshowUiState = SlideshowUiState(),
+    onBindSlideshowSong: (Uri?) -> Unit = {},
+    onShowSlideshowSheet: () -> Unit = {},
+    onDismissSlideshowSheet: () -> Unit = {},
+    onImportSlideshowImages: (List<Uri>) -> Unit = {},
+    onDeleteSlideshowImage: (SlideshowImage) -> Unit = {},
+    onMoveSlideshowImage: (Int, Int) -> Unit = { _, _ -> },
+    onSetSlideshowTiming: (SlideshowTiming) -> Unit = {},
+    onSetSlideshowIntervalMs: (Long) -> Unit = {},
+    onSetSlideshowEnabled: (Boolean) -> Unit = {},
+    onClearSlideshow: () -> Unit = {},
+    onToggleSlideshowMode: () -> Unit = {},
+    onClearSlideshowMessage: () -> Unit = {},
+    loadSlideBitmap: suspend (SlideshowImage, Int, Int) -> android.graphics.Bitmap? = { _, _, _ -> null },
+    loadSlideThumbnail: suspend (SlideshowImage, Int) -> android.graphics.Bitmap? = { _, _ -> null }
 ) {
     // 全屏播放器本地状态
     var showFullPlayer by remember { mutableStateOf(false) }
@@ -139,6 +163,25 @@ fun MainScreen(
     val uriHandler = LocalUriHandler.current
     var showMenu by remember { mutableStateOf(false) }
     var showAddMenu by remember { mutableStateOf(false) }  // 右上角 + 按钮菜单
+
+    // ===== 系统返回 / 手势返回：统一分层处理 =====
+    // Dialog 与 ModalBottomSheet 各自处于独立 Window，返回会被它们自己的 Window 先消费，
+    // 不会走到这里；播放队列一项仅作兜底，保证图层重构后依然正确。
+    val isFullPlayerVisible = showFullPlayer && playerState.currentItem != null
+
+    // 返回优先级栈：从内到外。新增覆盖层只需在正确位置插入一行。
+    val backStack = listOf(
+        BackLayer(slideshowState.showManageSheet) { onDismissSlideshowSheet() }, // 1. 幻灯片管理（兜底）
+        BackLayer(showQueue) { showQueue = false },                              // 2. 播放队列（兜底）
+        BackLayer(isFullPlayerVisible) { showFullPlayer = false },               // 3. 全屏播放器
+        BackLayer(uiState.isSelectionMode) { onToggleSelectionMode() }           // 4. 多选模式
+        // 5. 主列表：不拦截，交给系统退出应用
+    )
+    val topBackLayer = backStack.firstOrNull { it.visible }
+
+    BackHandler(enabled = topBackLayer != null) {
+        topBackLayer?.onBack?.invoke()
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(uiState.message) {
@@ -161,6 +204,19 @@ fun MainScreen(
         playerState.errorMessage?.let {
             snackbarHostState.showSnackbar(it)
             onClearPlayerError()
+        }
+    }
+
+    // 幻灯片跟随当前播放的歌曲，这样各类修改回调都不必再传 uri
+    LaunchedEffect(playerState.currentItem?.uri) {
+        onBindSlideshowSong(playerState.currentItem?.uri)
+    }
+
+    // 幻灯片操作提示
+    LaunchedEffect(slideshowState.message) {
+        slideshowState.message?.let {
+            snackbarHostState.showSnackbar(it)
+            onClearSlideshowMessage()
         }
     }
 
@@ -260,7 +316,7 @@ fun MainScreen(
                 LargeTopAppBar(
                     title = {
                         Text(
-                            "音乐标签 [v0610c]", // 版本标记 - 批量违禁词同步歌曲名 + 批量封面
+                            "音乐标签 [v0726a]", // 版本标记 - 手势返回分层 + 歌曲幻灯片
                             style = MaterialTheme.typography.displaySmall
                         )
                     },
@@ -740,7 +796,7 @@ fun MainScreen(
     }
 
     // 全屏播放器覆盖层
-    if (showFullPlayer && playerState.currentItem != null) {
+    if (isFullPlayerVisible) {
         FullPlayerScreen(
             playerState = playerState,
             onClose = { showFullPlayer = false },
@@ -751,7 +807,31 @@ fun MainScreen(
             onToggleShuffle = onToggleShuffle,
             onCycleRepeat = onCycleRepeat,
             onOpenQueue = { showQueue = true },
-            onSeekToItem = onSeekToItem
+            onSeekToItem = onSeekToItem,
+            slideshowConfig = slideshowState.currentConfig,
+            slideshowMode = slideshowState.effectiveMode,
+            loadSlideBitmap = loadSlideBitmap,
+            onToggleSlideshowMode = onToggleSlideshowMode,
+            onOpenSlideshowManage = onShowSlideshowSheet
+        )
+    }
+
+    // 幻灯片管理弹窗（层级在全屏播放器之上）
+    if (slideshowState.showManageSheet && playerState.currentItem != null) {
+        SlideshowManageSheet(
+            songTitle = playerState.currentItem.displayTitle,
+            songDurationMs = playerState.duration,
+            config = slideshowState.currentConfig,
+            isImporting = slideshowState.isImporting,
+            loadThumbnail = loadSlideThumbnail,
+            onPickImages = onImportSlideshowImages,
+            onDeleteImage = onDeleteSlideshowImage,
+            onMoveImage = onMoveSlideshowImage,
+            onSetTiming = onSetSlideshowTiming,
+            onSetIntervalMs = onSetSlideshowIntervalMs,
+            onSetEnabled = onSetSlideshowEnabled,
+            onClearAll = onClearSlideshow,
+            onDismiss = onDismissSlideshowSheet
         )
     }
 

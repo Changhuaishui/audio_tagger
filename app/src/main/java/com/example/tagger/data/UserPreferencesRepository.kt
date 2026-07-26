@@ -8,6 +8,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.tagger.model.ObfuscationMapping
 import com.example.tagger.model.ObfuscationMode
 import com.example.tagger.model.ReplacementRule
+import com.example.tagger.model.SlideshowConfig
+import com.example.tagger.model.SlideshowImage
+import com.example.tagger.model.SlideshowTiming
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -137,6 +140,56 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
+    // ==================== 歌曲幻灯片 ====================
+
+    /**
+     * 所有歌曲的幻灯片配置，key 为 songKey。
+     *
+     * 注意：这里只存**索引**（文件名与顺序、间隔、模式），图片字节一律在
+     * filesDir/slideshows/ 下。Preferences DataStore 每次 edit 会整文件重写，
+     * 把图片塞进来会导致改一次间隔就产生几 MB 磁盘写。
+     */
+    val slideshowConfigsFlow: Flow<Map<String, SlideshowConfig>> = context.dataStore.data.map { prefs ->
+        parseSlideshowConfigs(prefs[PreferencesKeys.SLIDESHOW_CONFIGS] ?: "[]")
+    }
+
+    suspend fun getSlideshowConfigs(): Map<String, SlideshowConfig> = slideshowConfigsFlow.first()
+
+    suspend fun getSlideshowConfig(songKey: String): SlideshowConfig? =
+        slideshowConfigsFlow.first()[songKey]
+
+    /** 保存（新增或覆盖）一首歌的幻灯片配置 */
+    suspend fun saveSlideshowConfig(config: SlideshowConfig) {
+        context.dataStore.edit { prefs ->
+            val current = parseSlideshowConfigs(prefs[PreferencesKeys.SLIDESHOW_CONFIGS] ?: "[]")
+            val updated = current + (config.songKey to config.copy(updatedAt = System.currentTimeMillis()))
+            prefs[PreferencesKeys.SLIDESHOW_CONFIGS] = serializeSlideshowConfigs(updated)
+        }
+    }
+
+    suspend fun deleteSlideshowConfig(songKey: String) {
+        context.dataStore.edit { prefs ->
+            val current = parseSlideshowConfigs(prefs[PreferencesKeys.SLIDESHOW_CONFIGS] ?: "[]")
+            prefs[PreferencesKeys.SLIDESHOW_CONFIGS] = serializeSlideshowConfigs(current - songKey)
+        }
+    }
+
+    /** 歌曲 uri 变化（部分重命名路径会换 uri）时迁移配置 */
+    suspend fun migrateSlideshowKey(oldKey: String, newKey: String, newSourceUri: String) {
+        if (oldKey == newKey) return
+        context.dataStore.edit { prefs ->
+            val current = parseSlideshowConfigs(prefs[PreferencesKeys.SLIDESHOW_CONFIGS] ?: "[]")
+            val old = current[oldKey] ?: return@edit
+            val migrated = old.copy(
+                songKey = newKey,
+                sourceUri = newSourceUri,
+                updatedAt = System.currentTimeMillis()
+            )
+            prefs[PreferencesKeys.SLIDESHOW_CONFIGS] =
+                serializeSlideshowConfigs(current - oldKey + (newKey to migrated))
+        }
+    }
+
     // ==================== JSON 序列化/反序列化 ====================
 
     private fun parseReplacementRules(json: String): List<ReplacementRule> {
@@ -186,6 +239,83 @@ class UserPreferencesRepository(private val context: Context) {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    /**
+     * 解析幻灯片配置。
+     *
+     * 与上面两个 parse 方法不同，这里**逐条 try/catch**：一条坏记录只跳过自己，
+     * 不会像整体 catch 那样把用户全部歌曲的幻灯片一次性丢光。
+     */
+    private fun parseSlideshowConfigs(json: String): Map<String, SlideshowConfig> {
+        val array = try {
+            JSONArray(json)
+        } catch (e: Exception) {
+            return emptyMap()
+        }
+        val result = LinkedHashMap<String, SlideshowConfig>()
+        for (i in 0 until array.length()) {
+            try {
+                val obj = array.getJSONObject(i)
+                val songKey = obj.getString("songKey")
+                val imagesArray = obj.optJSONArray("images") ?: JSONArray()
+                val images = ArrayList<SlideshowImage>(imagesArray.length())
+                for (j in 0 until imagesArray.length()) {
+                    try {
+                        val img = imagesArray.getJSONObject(j)
+                        images += SlideshowImage(
+                            id = img.getString("id"),
+                            fileName = img.getString("fileName"),
+                            width = img.optInt("width", 0),
+                            height = img.optInt("height", 0),
+                            addedAt = img.optLong("addedAt", 0L)
+                        )
+                    } catch (e: Exception) {
+                        // 单张坏记录跳过
+                    }
+                }
+                result[songKey] = SlideshowConfig(
+                    songKey = songKey,
+                    sourceUri = obj.optString("sourceUri", ""),
+                    images = images,
+                    timing = runCatching {
+                        SlideshowTiming.valueOf(obj.optString("timing", SlideshowTiming.FIXED.name))
+                    }.getOrDefault(SlideshowTiming.FIXED),
+                    intervalMs = obj.optLong("intervalMs", SlideshowConfig.DEFAULT_INTERVAL_MS),
+                    enabled = obj.optBoolean("enabled", true),
+                    updatedAt = obj.optLong("updatedAt", 0L)
+                )
+            } catch (e: Exception) {
+                // 单首歌坏记录跳过
+            }
+        }
+        return result
+    }
+
+    private fun serializeSlideshowConfigs(map: Map<String, SlideshowConfig>): String {
+        val array = JSONArray()
+        map.values.forEach { config ->
+            val imagesArray = JSONArray()
+            config.images.forEach { img ->
+                imagesArray.put(JSONObject().apply {
+                    put("id", img.id)
+                    put("fileName", img.fileName)
+                    put("width", img.width)
+                    put("height", img.height)
+                    put("addedAt", img.addedAt)
+                })
+            }
+            array.put(JSONObject().apply {
+                put("songKey", config.songKey)
+                put("sourceUri", config.sourceUri)
+                put("images", imagesArray)
+                put("timing", config.timing.name)
+                put("intervalMs", config.intervalMs)
+                put("enabled", config.enabled)
+                put("updatedAt", config.updatedAt)
+            })
+        }
+        return array.toString()
     }
 
     private fun serializeObfuscationMappings(mappings: List<ObfuscationMapping>): String {

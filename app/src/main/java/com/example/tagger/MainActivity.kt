@@ -26,6 +26,7 @@ import com.example.tagger.ui.MainScreen
 import com.example.tagger.ui.MainViewModel
 import com.example.tagger.ui.PendingRenameAction
 import com.example.tagger.ui.player.PlayerViewModel
+import com.example.tagger.ui.player.SlideshowViewModel
 import com.example.tagger.ui.theme.AudioTaggerTheme
 import com.example.tagger.ui.video.VideoViewModel
 import kotlinx.coroutines.launch
@@ -34,13 +35,14 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // 版本标记 - 用于验证新版本正在运行
-        const val VERSION_TAG = "v0610c_batch_sync_cover"
+        const val VERSION_TAG = "v0726a_back_nav_slideshow"
         private const val TAG = "MainActivity"
     }
 
     private val viewModel: MainViewModel by viewModels()
     private val videoViewModel: VideoViewModel by viewModels()
     private val playerViewModel: PlayerViewModel by viewModels()
+    private val slideshowViewModel: SlideshowViewModel by viewModels()
 
     // 待执行的操作类型
     private var pendingPickerType: PickerType? = null
@@ -142,6 +144,7 @@ class MainActivity : ComponentActivity() {
                     val uiState by viewModel.uiState.collectAsState()
                     val videoUiState by videoViewModel.uiState.collectAsState()
                     val playerState by playerViewModel.uiState.collectAsState()
+                    val slideshowState by slideshowViewModel.uiState.collectAsState()
 
                     MainScreen(
                         uiState = uiState,
@@ -242,7 +245,27 @@ class MainActivity : ComponentActivity() {
                         onToggleShuffle = { playerViewModel.toggleShuffle() },
                         onCycleRepeat = { playerViewModel.cycleRepeatMode() },
                         onSeekToItem = { playerViewModel.seekToItem(it) },
-                        onRemoveFromQueue = { playerViewModel.removeFromPlaylist(it) }
+                        onRemoveFromQueue = { playerViewModel.removeFromPlaylist(it) },
+                        // 歌曲幻灯片
+                        slideshowState = slideshowState,
+                        onBindSlideshowSong = { slideshowViewModel.bindSong(it) },
+                        onShowSlideshowSheet = { slideshowViewModel.showManageSheet(true) },
+                        onDismissSlideshowSheet = { slideshowViewModel.showManageSheet(false) },
+                        onImportSlideshowImages = { slideshowViewModel.importImages(it) },
+                        onDeleteSlideshowImage = { slideshowViewModel.deleteImage(it) },
+                        onMoveSlideshowImage = { from, to -> slideshowViewModel.moveImage(from, to) },
+                        onSetSlideshowTiming = { slideshowViewModel.setTiming(it) },
+                        onSetSlideshowIntervalMs = { slideshowViewModel.setIntervalMs(it) },
+                        onSetSlideshowEnabled = { slideshowViewModel.setEnabled(it) },
+                        onClearSlideshow = { slideshowViewModel.clearAll() },
+                        onToggleSlideshowMode = { slideshowViewModel.toggleDisplayMode() },
+                        onClearSlideshowMessage = { slideshowViewModel.clearMessage() },
+                        loadSlideBitmap = { image, w, h ->
+                            slideshowViewModel.loadFullImage(image, w, h)
+                        },
+                        loadSlideThumbnail = { image, size ->
+                            slideshowViewModel.loadThumbnail(image, size)
+                        }
                     )
                 }
             }
