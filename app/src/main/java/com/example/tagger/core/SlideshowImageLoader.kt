@@ -1,7 +1,9 @@
 package com.example.tagger.core
 
+import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +22,7 @@ private const val TAG = "SlideshowImageLoader"
  * 持有底层 Bitmap 引用，若在缓存淘汰时 recycle 而该图还挂在正在淡出的 Crossfade
  * 子树上，会直接崩在 "Canvas: trying to use a recycled bitmap"。交给 GC 即可。
  */
-class SlideshowImageLoader(maxKb: Int) {
+class SlideshowImageLoader(maxKb: Int, private val resolver: ContentResolver? = null) {
 
     companion object {
         /** 全屏背景用的缓存容量：堆的 1/8 */
@@ -80,6 +82,51 @@ class SlideshowImageLoader(maxKb: Int) {
         } catch (t: Throwable) {
             // OutOfMemoryError 不是 Exception，必须捕 Throwable
             Log.e(TAG, "解码幻灯片图片失败: ${file.name}", t)
+            null
+        }
+    }
+
+    /**
+     * 从 content:// URI 解码图片（相册绑定模式用）。解码策略与 [load] 一致，仅来源不同。
+     */
+    suspend fun loadUri(
+        uri: Uri,
+        reqW: Int,
+        reqH: Int,
+        cfg: Bitmap.Config = Bitmap.Config.RGB_565
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val key = "uri:$uri@${reqW}x${reqH}"
+        cache.get(key)?.let { return@withContext it }
+
+        val r = resolver ?: return@withContext null
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            // 注意：inJustDecodeBounds 下 decodeStream 返回 null 属正常，不能拿它判空，
+            // 只能靠 openInputStream 本身是否为 null 来判断（无权限 / URI 失效）
+            r.openInputStream(uri) ?: return@withContext null
+            r.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+
+            var sample = 1
+            if (reqW > 0 && reqH > 0) {
+                while (bounds.outHeight / sample >= reqH && bounds.outWidth / sample >= reqW) {
+                    sample *= 2
+                }
+                if (sample > 1) sample /= 2
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = cfg
+            }
+            val bitmap = r.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return@withContext null
+
+            cache.put(key, bitmap)
+            bitmap
+        } catch (t: Throwable) {
+            Log.e(TAG, "解码相册图片失败: $uri", t)
             null
         }
     }

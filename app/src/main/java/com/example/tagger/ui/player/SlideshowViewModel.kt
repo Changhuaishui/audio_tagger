@@ -6,14 +6,18 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.tagger.core.AlbumInfo
 import com.example.tagger.core.SlideshowImageLoader
 import com.example.tagger.core.SlideshowManager
 import com.example.tagger.data.UserPreferencesRepository
 import com.example.tagger.model.SlideshowConfig
 import com.example.tagger.model.SlideshowDisplayMode
 import com.example.tagger.model.SlideshowImage
+import com.example.tagger.model.SlideshowSource
 import com.example.tagger.model.SlideshowTiming
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -35,6 +39,13 @@ data class SlideshowUiState(
     val showManageSheet: Boolean = false,
     /** 用户手动切换的显示模式；null 表示跟随默认策略 */
     val userModeOverride: SlideshowDisplayMode? = null,
+    /** 已解析的播放用图片列表（IMPORTED=导入图；ALBUM=相册实时图） */
+    val currentImages: List<SlideshowImage> = emptyList(),
+    /** 是否展示「选择相册」列表 */
+    val showAlbumPicker: Boolean = false,
+    /** 相册影集列表 */
+    val albums: List<AlbumInfo> = emptyList(),
+    val albumLoadError: String? = null,
     val message: String? = null
 ) {
     val currentConfig: SlideshowConfig?
@@ -61,10 +72,10 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = UserPreferencesRepository(application)
 
     /** 全屏背景用（较大缓存） */
-    val fullLoader = SlideshowImageLoader(SlideshowImageLoader.fullScreenCacheKb())
+    val fullLoader = SlideshowImageLoader(SlideshowImageLoader.fullScreenCacheKb(), application.contentResolver)
 
     /** 管理弹窗缩略图用（较小缓存） */
-    val thumbLoader = SlideshowImageLoader(SlideshowImageLoader.thumbnailCacheKb())
+    val thumbLoader = SlideshowImageLoader(SlideshowImageLoader.thumbnailCacheKb(), application.contentResolver)
 
     private val _uiState = MutableStateFlow(SlideshowUiState())
     val uiState: StateFlow<SlideshowUiState> = _uiState.asStateFlow()
@@ -80,6 +91,10 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
                     cleanedUp = true
                     manager.cleanupOrphanDirs(configs.keys)
                 }
+                val key = _uiState.value.boundSongKey
+                val cfg = key?.let { configs[it] }
+                val images = withContext(Dispatchers.IO) { resolveImages(cfg) }
+                _uiState.value = _uiState.value.copy(currentImages = images)
             }
         }
     }
@@ -94,20 +109,37 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.value = _uiState.value.copy(
             boundSongKey = key,
             boundSongUri = uri?.toString().orEmpty(),
-            userModeOverride = null
+            userModeOverride = null,
+            currentImages = emptyList(),
+            showAlbumPicker = false,
+            albums = emptyList(),
+            albumLoadError = null
         )
         Log.d(TAG, "绑定歌曲: $uri -> $key")
+        viewModelScope.launch {
+            val cfg = key?.let { repository.getSlideshowConfig(it) }
+            val images = withContext(Dispatchers.IO) { resolveImages(cfg) }
+            _uiState.value = _uiState.value.copy(currentImages = images)
+        }
     }
 
     /** 解析某张图片在磁盘上的文件，供 UI 层解码 */
     suspend fun loadFullImage(image: SlideshowImage, reqW: Int, reqH: Int): Bitmap? {
         val key = _uiState.value.boundSongKey ?: return null
-        return fullLoader.load(manager.imageFile(key, image), reqW, reqH)
+        return if (image.contentUri != null) {
+            fullLoader.loadUri(Uri.parse(image.contentUri), reqW, reqH)
+        } else {
+            fullLoader.load(manager.imageFile(key, image), reqW, reqH)
+        }
     }
 
     suspend fun loadThumbnail(image: SlideshowImage, size: Int): Bitmap? {
         val key = _uiState.value.boundSongKey ?: return null
-        return thumbLoader.load(manager.imageFile(key, image), size, size)
+        return if (image.contentUri != null) {
+            thumbLoader.loadUri(Uri.parse(image.contentUri), size, size)
+        } else {
+            thumbLoader.load(manager.imageFile(key, image), size, size)
+        }
     }
 
     /** 导入用户选中的图片 */
@@ -174,6 +206,7 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
             thumbLoader.removeForSong(key)
             _uiState.value = _uiState.value.copy(
                 userModeOverride = null,
+                currentImages = emptyList(),
                 message = "已清空幻灯片"
             )
         }
@@ -211,6 +244,89 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.value = _uiState.value.copy(boundSongKey = newKey)
                 }
             }
+        }
+    }
+
+    /**
+     * 绑定某个相册影集：保存 ALBUM 模式配置（不复制图片，不限制张数），
+     * 图片在播放时按相册实时读取。
+     */
+    fun bindAlbum(bucketId: String, name: String) {
+        val state = _uiState.value
+        val key = state.boundSongKey ?: return
+        val sourceUri = state.currentConfig?.sourceUri?.ifEmpty { state.boundSongUri }
+            ?: state.boundSongUri
+        viewModelScope.launch {
+            val config = SlideshowConfig(
+                songKey = key,
+                sourceUri = sourceUri,
+                source = SlideshowSource.ALBUM,
+                albumBucketId = bucketId,
+                albumName = name,
+                timing = SlideshowTiming.FIXED,
+                intervalMs = SlideshowConfig.DEFAULT_INTERVAL_MS,
+                enabled = true,
+                updatedAt = System.currentTimeMillis()
+            )
+            repository.saveSlideshowConfig(config)
+            _uiState.value = _uiState.value.copy(
+                showAlbumPicker = false,
+                albums = emptyList(),
+                albumLoadError = null,
+                message = "已绑定相册：$name"
+            )
+        }
+    }
+
+    /** 解除相册绑定，回到无幻灯片状态 */
+    fun unbindAlbum() {
+        val key = _uiState.value.boundSongKey ?: return
+        viewModelScope.launch {
+            val config = _uiState.value.currentConfig ?: return@launch
+            repository.saveSlideshowConfig(
+                config.copy(
+                    source = SlideshowSource.IMPORTED,
+                    albumBucketId = null,
+                    albumName = null,
+                    images = emptyList()
+                )
+            )
+            _uiState.value = _uiState.value.copy(
+                currentImages = emptyList(),
+                message = "已解除相册绑定"
+            )
+        }
+    }
+
+    /** 展示/隐藏「选择相册」列表；展示时立即拉取相册列表 */
+    fun showAlbumPicker(show: Boolean) {
+        _uiState.value = _uiState.value.copy(
+            showAlbumPicker = show,
+            albumLoadError = null,
+            albums = if (show) emptyList() else _uiState.value.albums
+        )
+        if (show) loadAlbums()
+    }
+
+    /** 重新拉取相册列表（权限已授予的情况下） */
+    fun loadAlbums() {
+        viewModelScope.launch {
+            try {
+                val list = manager.listAlbums()
+                _uiState.value = _uiState.value.copy(albums = list, albumLoadError = null)
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(albumLoadError = "无法读取相册：${e.message}")
+            }
+        }
+    }
+
+    /** 根据配置解析出实际播放用的图片列表 */
+    private suspend fun resolveImages(config: SlideshowConfig?): List<SlideshowImage> {
+        if (config == null) return emptyList()
+        return when (config.source) {
+            SlideshowSource.IMPORTED -> config.images
+            SlideshowSource.ALBUM ->
+                config.albumBucketId?.let { manager.queryAlbumImages(it) } ?: emptyList()
         }
     }
 

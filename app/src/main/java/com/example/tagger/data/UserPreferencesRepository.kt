@@ -10,6 +10,7 @@ import com.example.tagger.model.ObfuscationMode
 import com.example.tagger.model.ReplacementRule
 import com.example.tagger.model.SlideshowConfig
 import com.example.tagger.model.SlideshowImage
+import com.example.tagger.model.SlideshowSource
 import com.example.tagger.model.SlideshowTiming
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -265,7 +266,8 @@ class UserPreferencesRepository(private val context: Context) {
                         val img = imagesArray.getJSONObject(j)
                         images += SlideshowImage(
                             id = img.getString("id"),
-                            fileName = img.getString("fileName"),
+                            fileName = img.optString("fileName").takeIf { it.isNotEmpty() },
+                            contentUri = img.optString("contentUri").takeIf { it.isNotEmpty() },
                             width = img.optInt("width", 0),
                             height = img.optInt("height", 0),
                             addedAt = img.optLong("addedAt", 0L)
@@ -277,6 +279,11 @@ class UserPreferencesRepository(private val context: Context) {
                 result[songKey] = SlideshowConfig(
                     songKey = songKey,
                     sourceUri = obj.optString("sourceUri", ""),
+                    source = runCatching {
+                        SlideshowSource.valueOf(obj.optString("source", SlideshowSource.IMPORTED.name))
+                    }.getOrDefault(SlideshowSource.IMPORTED),
+                    albumBucketId = obj.optString("albumBucketId").takeIf { it.isNotEmpty() },
+                    albumName = obj.optString("albumName").takeIf { it.isNotEmpty() },
                     images = images,
                     timing = runCatching {
                         SlideshowTiming.valueOf(obj.optString("timing", SlideshowTiming.FIXED.name))
@@ -299,7 +306,8 @@ class UserPreferencesRepository(private val context: Context) {
             config.images.forEach { img ->
                 imagesArray.put(JSONObject().apply {
                     put("id", img.id)
-                    put("fileName", img.fileName)
+                    img.fileName?.let { put("fileName", it) }
+                    img.contentUri?.let { put("contentUri", it) }
                     put("width", img.width)
                     put("height", img.height)
                     put("addedAt", img.addedAt)
@@ -308,6 +316,9 @@ class UserPreferencesRepository(private val context: Context) {
             array.put(JSONObject().apply {
                 put("songKey", config.songKey)
                 put("sourceUri", config.sourceUri)
+                put("source", config.source.name)
+                config.albumBucketId?.let { put("albumBucketId", it) }
+                config.albumName?.let { put("albumName", it) }
                 put("images", imagesArray)
                 put("timing", config.timing.name)
                 put("intervalMs", config.intervalMs)

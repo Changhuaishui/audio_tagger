@@ -1,15 +1,27 @@
 package com.example.tagger.model
 
 /**
+ * 幻灯片图片来源模式。
+ */
+enum class SlideshowSource {
+    /** 用户逐张导入并复制到 App 私有目录（传统模式） */
+    IMPORTED,
+
+    /** 绑定某个相册影集，播放时实时读取该相册的图片（不复制、不限张数） */
+    ALBUM
+}
+
+/**
  * 幻灯片单张图片。
  *
- * fileName 即磁盘上的文件名（位于 filesDir/slideshows/<songKey>/ 下），
- * 顺序**不编码进文件名**，而是由 [SlideshowConfig.images] 的列表顺序决定——
- * 这样调整顺序时磁盘零 IO、零重命名风险。
+ * - IMPORTED 模式：[fileName] 即磁盘文件名（位于 filesDir/slideshows/<songKey>/ 下），
+ *   顺序由 [SlideshowConfig.images] 的列表顺序决定，调整顺序时磁盘零 IO。
+ * - ALBUM 模式：[contentUri] 即相册图片的 MediaStore content:// URI，播放时按需解码，不落盘。
  */
 data class SlideshowImage(
     val id: String,
-    val fileName: String,
+    val fileName: String? = null,
+    val contentUri: String? = null,
     val width: Int = 0,
     val height: Int = 0,
     val addedAt: Long = System.currentTimeMillis()
@@ -42,15 +54,21 @@ enum class SlideshowDisplayMode {
 data class SlideshowConfig(
     val songKey: String,
     val sourceUri: String,
+    val source: SlideshowSource = SlideshowSource.IMPORTED,
+    val albumBucketId: String? = null,
+    val albumName: String? = null,
     val images: List<SlideshowImage> = emptyList(),
     val timing: SlideshowTiming = SlideshowTiming.FIXED,
     val intervalMs: Long = DEFAULT_INTERVAL_MS,
     val enabled: Boolean = true,
     val updatedAt: Long = 0L
 ) {
-    /** 是否可用于播放（已启用且至少有一张图） */
+    /** 是否可用于播放（已启用，且 IMPORTED 至少有一张图 / ALBUM 已绑定相册） */
     val isUsable: Boolean
-        get() = enabled && images.isNotEmpty()
+        get() = enabled && when (source) {
+            SlideshowSource.IMPORTED -> images.isNotEmpty()
+            SlideshowSource.ALBUM -> !albumBucketId.isNullOrEmpty()
+        }
 
     companion object {
         const val DEFAULT_INTERVAL_MS = 5000L

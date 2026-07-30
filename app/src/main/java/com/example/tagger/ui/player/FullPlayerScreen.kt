@@ -63,6 +63,7 @@ import com.example.tagger.model.CoverArt
 import com.example.tagger.model.SlideshowConfig
 import com.example.tagger.model.SlideshowDisplayMode
 import com.example.tagger.model.SlideshowImage
+import com.example.tagger.model.SlideshowTiming
 
 /**
  * 获取用于显示的 Bitmap（优先 coverArt，其次 cover 模型）
@@ -111,6 +112,7 @@ fun FullPlayerScreen(
     onOpenQueue: () -> Unit = {},
     onSeekToItem: (Int) -> Unit = {},
     slideshowConfig: SlideshowConfig? = null,
+    resolvedImages: List<SlideshowImage> = emptyList(),
     slideshowMode: SlideshowDisplayMode = SlideshowDisplayMode.CLASSIC,
     loadSlideBitmap: suspend (SlideshowImage, Int, Int) -> Bitmap? = { _, _, _ -> null },
     onToggleSlideshowMode: () -> Unit = {},
@@ -122,7 +124,7 @@ fun FullPlayerScreen(
     val currentIndex = playerState.currentIndex
 
     // 幻灯片可用性与最终生效的显示模式
-    val slideshowImages = slideshowConfig?.takeIf { it.isUsable }?.images ?: emptyList()
+    val slideshowImages = if (slideshowConfig?.isUsable == true) resolvedImages else emptyList()
     val hasSlideshow = slideshowImages.isNotEmpty()
     val isImmersive = hasSlideshow && slideshowMode == SlideshowDisplayMode.IMMERSIVE
 
@@ -132,8 +134,8 @@ fun FullPlayerScreen(
         SlideshowTimeline.indexAt(
             positionMs = playerState.currentPosition,
             durationMs = playerState.duration,
-            timing = slideshowConfig!!.timing,
-            intervalMs = slideshowConfig.intervalMs,
+            timing = slideshowConfig?.timing ?: SlideshowTiming.FIXED,
+            intervalMs = slideshowConfig?.intervalMs ?: SlideshowConfig.DEFAULT_INTERVAL_MS,
             count = slideshowImages.size
         )
     } else 0

@@ -7,7 +7,10 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -18,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,9 +32,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.tagger.core.AlbumInfo
 import com.example.tagger.core.SlideshowManager
 import com.example.tagger.model.SlideshowConfig
 import com.example.tagger.model.SlideshowImage
+import com.example.tagger.model.SlideshowSource
 import com.example.tagger.model.SlideshowTiming
 import com.example.tagger.ui.theme.AppPrimaryColor
 
@@ -59,7 +65,16 @@ fun SlideshowManageSheet(
     onSetIntervalMs: (Long) -> Unit,
     onSetEnabled: (Boolean) -> Unit,
     onClearAll: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    showAlbumPicker: Boolean = false,
+    albums: List<AlbumInfo> = emptyList(),
+    albumLoadError: String? = null,
+    imageCount: Int = 0,
+    onRequestBindAlbum: () -> Unit = {},
+    onPickAlbum: (String, String) -> Unit = { _, _ -> },
+    onUnbindAlbum: () -> Unit = {},
+    onLoadAlbums: () -> Unit = {},
+    onDismissAlbumPicker: () -> Unit = {}
 ) {
     val images = config?.images ?: emptyList()
     val timing = config?.timing ?: SlideshowTiming.FIXED
@@ -109,87 +124,150 @@ fun SlideshowManageSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 添加图片
-            if (isImporting) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = AppPrimaryColor
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text("正在导入…", style = MaterialTheme.typography.bodyMedium)
-                }
+            if (showAlbumPicker) {
+                AlbumPickerSection(
+                    albums = albums,
+                    albumLoadError = albumLoadError,
+                    onLoadAlbums = onLoadAlbums,
+                    onPickAlbum = onPickAlbum,
+                    onDismiss = onDismissAlbumPicker
+                )
             } else {
-                OutlinedButton(
-                    onClick = {
-                        photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium
-                ) {
-                    Icon(
-                        Icons.Outlined.AddPhotoAlternate,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("添加图片（已有 ${images.size}/${SlideshowManager.MAX_IMAGES_PER_SONG} 张）")
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 图片网格
-            if (images.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(96.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "还没有图片。导入后播放这首歌时会自动轮播，直到歌曲结束。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(images, key = { it.id }) { image ->
-                        val position = images.indexOfFirst { it.id == image.id }
-                        SlideshowThumbnail(
-                            image = image,
-                            position = position,
-                            total = images.size,
-                            loadThumbnail = loadThumbnail,
-                            onDelete = { onDeleteImage(image) },
-                            onMoveLeft = { if (position > 0) onMoveImage(position, position - 1) },
-                            onMoveRight = {
-                                if (position < images.lastIndex) onMoveImage(position, position + 1)
-                            }
-                        )
+                // 已绑定相册的提示
+                if (config?.source == SlideshowSource.ALBUM) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Outlined.Collections,
+                                contentDescription = null,
+                                tint = AppPrimaryColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                "已绑定相册：${config.albumName}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = onUnbindAlbum) {
+                            Text("解除绑定", color = MaterialTheme.colorScheme.error)
+                        }
                     }
+                    Spacer(modifier = Modifier.height(16.dp))
+                } else {
+                    // 添加图片（IMPORTED 模式）
+                    if (isImporting) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = AppPrimaryColor
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text("正在导入…", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                photoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.medium
+                        ) {
+                            Icon(
+                                Icons.Outlined.AddPhotoAlternate,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("添加图片（已有 ${images.size}/${SlideshowManager.MAX_IMAGES_PER_SONG} 张）")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // 绑定相册影集（不复制、不限张数）
+                    OutlinedButton(
+                        onClick = onRequestBindAlbum,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium
+                    ) {
+                        Icon(
+                            Icons.Outlined.Collections,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("绑定相册影集（实时播放，不占存储）")
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+
+                // 图片网格（仅 IMPORTED 模式且有图）
+                if (config?.source != SlideshowSource.ALBUM) {
+                    if (images.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(96.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "还没有图片。导入后播放这首歌时会自动轮播，直到歌曲结束。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(images, key = { it.id }) { image ->
+                                val position = images.indexOfFirst { it.id == image.id }
+                                SlideshowThumbnail(
+                                    image = image,
+                                    position = position,
+                                    total = images.size,
+                                    loadThumbnail = loadThumbnail,
+                                    onDelete = { onDeleteImage(image) },
+                                    onMoveLeft = { if (position > 0) onMoveImage(position, position - 1) },
+                                    onMoveRight = {
+                                        if (position < images.lastIndex) onMoveImage(position, position + 1)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(20.dp))
+                    HorizontalDivider()
+                } else {
+                    Spacer(modifier = Modifier.height(20.dp))
+                    HorizontalDivider()
                 }
             }
-
-            Spacer(modifier = Modifier.height(20.dp))
-            HorizontalDivider()
             Spacer(modifier = Modifier.height(16.dp))
 
             // 切换间隔
@@ -216,10 +294,10 @@ fun SlideshowManageSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("平均分配到歌曲时长", style = MaterialTheme.typography.bodyLarge)
-                    val subtitle = if (images.isEmpty() || songDurationMs <= 0L) {
+                    val subtitle = if (imageCount == 0 || songDurationMs <= 0L) {
                         "一轮正好放完，不循环"
                     } else {
-                        val slot = SlideshowTimeline.evenSlotMs(songDurationMs, images.size)
+                        val slot = SlideshowTimeline.evenSlotMs(songDurationMs, imageCount)
                         "每张约 %.1f 秒".format(slot / 1000f)
                     }
                     Text(
@@ -260,7 +338,7 @@ fun SlideshowManageSheet(
                 )
             }
 
-            if (images.isNotEmpty()) {
+            if (config != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(
                     onClick = { showClearConfirm = true },
@@ -268,7 +346,8 @@ fun SlideshowManageSheet(
                         contentColor = MaterialTheme.colorScheme.error
                     )
                 ) {
-                    Text("清空全部图片")
+                    val isAlbum = config.source == SlideshowSource.ALBUM
+                    Text(if (isAlbum) "解除相册绑定" else "清空全部图片")
                 }
             }
         }
@@ -278,7 +357,7 @@ fun SlideshowManageSheet(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             title = { Text("清空幻灯片") },
-            text = { Text("将删除这首歌的全部 ${images.size} 张幻灯片图片，此操作不可撤销。") },
+            text = { Text("将清除这首歌的幻灯片来源（${imageCount} 张），此操作不可撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     showClearConfirm = false
@@ -291,6 +370,90 @@ fun SlideshowManageSheet(
                 TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
             }
         )
+    }
+}
+
+/**
+ * 「选择相册影集」列表。点击某个相册即绑定其全部图片（实时读取，不复制）。
+ */
+@Composable
+private fun AlbumPickerSection(
+    albums: List<AlbumInfo>,
+    albumLoadError: String?,
+    onLoadAlbums: () -> Unit,
+    onPickAlbum: (String, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("选择相册影集", style = MaterialTheme.typography.titleMedium)
+        IconButton(onClick = onDismiss) {
+            Icon(Icons.Default.Close, contentDescription = "关闭")
+        }
+    }
+    Spacer(modifier = Modifier.height(16.dp))
+    when {
+        albumLoadError != null -> {
+            Text(
+                albumLoadError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(onClick = onLoadAlbums) { Text("重试") }
+        }
+        albums.isEmpty() -> {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = AppPrimaryColor
+                )
+            }
+        }
+        else -> {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(albums) { album ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPickAlbum(album.bucketId, album.name) }
+                            .padding(vertical = 12.dp, horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Outlined.Collections,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            album.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${album.count} 张",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

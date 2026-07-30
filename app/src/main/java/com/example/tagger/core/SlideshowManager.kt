@@ -1,11 +1,13 @@
 package com.example.tagger.core
 
+import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.provider.MediaStore
 import android.util.Log
 import com.example.tagger.model.SlideshowImage
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +17,13 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
+
+/** 一个相册影集的元信息（用于专辑绑定选择器） */
+data class AlbumInfo(
+    val bucketId: String,
+    val name: String,
+    val count: Int
+)
 
 private const val TAG = "SlideshowManager"
 
@@ -67,8 +76,73 @@ class SlideshowManager(private val context: Context) {
         return dir
     }
 
-    fun imageFile(songKey: String, image: SlideshowImage): File =
-        File(songDir(songKey), image.fileName)
+    fun imageFile(songKey: String, image: SlideshowImage): File {
+        val name = image.fileName ?: "invalid_${image.id}"
+        return File(songDir(songKey), name)
+    }
+
+    /**
+     * 列出设备上的图片相册影集（按图片数量降序）。
+     * 需要 READ_MEDIA_IMAGES（Android 13+）或 READ_EXTERNAL_STORAGE 权限。
+     */
+    fun listAlbums(): List<AlbumInfo> {
+        val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Images.Media.BUCKET_ID,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME
+        )
+        val map = LinkedHashMap<String, AlbumInfo>()
+        try {
+            context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
+                val nameIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                while (c.moveToNext()) {
+                    val bucketId = c.getString(idIdx) ?: continue
+                    val name = c.getString(nameIdx) ?: "相册"
+                    val existing = map[bucketId]
+                    map[bucketId] = existing?.copy(count = existing.count + 1)
+                        ?: AlbumInfo(bucketId, name, 1)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "列举相册失败", e)
+        }
+        return map.values.sortedByDescending { it.count }
+    }
+
+    /**
+     * 查询某相册影集下的全部图片，按添加时间升序。
+     * 返回带 contentUri 的 [SlideshowImage]，播放时按需解码，不复制到 App。
+     */
+    fun queryAlbumImages(bucketId: String): List<SlideshowImage> {
+        val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DATE_ADDED
+        )
+        val selection = "${MediaStore.Images.Media.BUCKET_ID} = ?"
+        val selectionArgs = arrayOf(bucketId)
+        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} ASC"
+        val result = mutableListOf<SlideshowImage>()
+        try {
+            context.contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val dateIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idIdx)
+                    val added = c.getLong(dateIdx) * 1000L
+                    result += SlideshowImage(
+                        id = id.toString(),
+                        contentUri = ContentUris.withAppendedId(uri, id).toString(),
+                        addedAt = added
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "查询相册图片失败: $bucketId", e)
+        }
+        return result
+    }
 
     /**
      * 导入图片：逐张复制 + 降采样 + 修正 EXIF 朝向 + 压成 JPEG 落盘。

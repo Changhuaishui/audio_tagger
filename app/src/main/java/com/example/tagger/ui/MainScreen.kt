@@ -154,6 +154,12 @@ fun MainScreen(
     onClearSlideshow: () -> Unit = {},
     onToggleSlideshowMode: () -> Unit = {},
     onClearSlideshowMessage: () -> Unit = {},
+    // 相册绑定（听歌自动切换图片 - 不复制、不限张数）
+    onRequestBindAlbum: () -> Unit = {},
+    onPickAlbum: (String, String) -> Unit = { _, _ -> },
+    onUnbindAlbum: () -> Unit = {},
+    onLoadAlbums: () -> Unit = {},
+    onDismissAlbumPicker: () -> Unit = {},
     loadSlideBitmap: suspend (SlideshowImage, Int, Int) -> android.graphics.Bitmap? = { _, _, _ -> null },
     loadSlideThumbnail: suspend (SlideshowImage, Int) -> android.graphics.Bitmap? = { _, _ -> null }
 ) {
@@ -316,7 +322,7 @@ fun MainScreen(
                 LargeTopAppBar(
                     title = {
                         Text(
-                            "音乐标签 [v0726b]", // 版本标记 - 修复幻灯片图片导入失败
+                            "音乐标签 [v0730c]", // 版本标记 - 幻灯片绑定相册影集图片解码修复（loadUri 过早返回 null）
                             style = MaterialTheme.typography.displaySmall
                         )
                     },
@@ -809,6 +815,7 @@ fun MainScreen(
             onOpenQueue = { showQueue = true },
             onSeekToItem = onSeekToItem,
             slideshowConfig = slideshowState.currentConfig,
+            resolvedImages = slideshowState.currentImages,
             slideshowMode = slideshowState.effectiveMode,
             loadSlideBitmap = loadSlideBitmap,
             onToggleSlideshowMode = onToggleSlideshowMode,
@@ -831,7 +838,16 @@ fun MainScreen(
             onSetIntervalMs = onSetSlideshowIntervalMs,
             onSetEnabled = onSetSlideshowEnabled,
             onClearAll = onClearSlideshow,
-            onDismiss = onDismissSlideshowSheet
+            onDismiss = onDismissSlideshowSheet,
+            showAlbumPicker = slideshowState.showAlbumPicker,
+            albums = slideshowState.albums,
+            albumLoadError = slideshowState.albumLoadError,
+            imageCount = slideshowState.currentImages.size,
+            onRequestBindAlbum = onRequestBindAlbum,
+            onPickAlbum = onPickAlbum,
+            onUnbindAlbum = onUnbindAlbum,
+            onLoadAlbums = onLoadAlbums,
+            onDismissAlbumPicker = onDismissAlbumPicker
         )
     }
 

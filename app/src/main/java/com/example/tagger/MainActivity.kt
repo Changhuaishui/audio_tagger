@@ -35,7 +35,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // 版本标记 - 用于验证新版本正在运行
-        const val VERSION_TAG = "v0726b_fix_slideshow_import"
+        const val VERSION_TAG = "v0730c_album_slideshow_loaduri_fix"
         private const val TAG = "MainActivity"
     }
 
@@ -68,6 +68,34 @@ class MainActivity : ComponentActivity() {
             launchVideoFilePicker()
         } else {
             Toast.makeText(this, "需要视频读取权限", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private var pendingImagesAction: (() -> Unit)? = null
+
+    private val imagesPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            pendingImagesAction?.invoke()
+        } else {
+            Toast.makeText(this, "需要图片读取权限才能绑定相册", Toast.LENGTH_SHORT).show()
+        }
+        pendingImagesAction = null
+    }
+
+    /** 在已获 READ_MEDIA_IMAGES 权限后执行 action；未授权则先请求 */
+    private fun withImagesPermission(action: () -> Unit) {
+        when {
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED -> action()
+            shouldShowRequestPermissionRationale(Manifest.permission.READ_MEDIA_IMAGES) ->
+                imagesPermissionLauncher.launch(Manifest.permission.READ_MEDIA_IMAGES)
+            else -> {
+                pendingImagesAction = action
+                imagesPermissionLauncher.launch(Manifest.permission.READ_MEDIA_IMAGES)
+            }
         }
     }
 
@@ -260,6 +288,12 @@ class MainActivity : ComponentActivity() {
                         onClearSlideshow = { slideshowViewModel.clearAll() },
                         onToggleSlideshowMode = { slideshowViewModel.toggleDisplayMode() },
                         onClearSlideshowMessage = { slideshowViewModel.clearMessage() },
+                        // 相册绑定（听歌自动切换图片 - 不复制、不限张数）
+                        onRequestBindAlbum = { withImagesPermission { slideshowViewModel.showAlbumPicker(true) } },
+                        onPickAlbum = { bucketId, name -> slideshowViewModel.bindAlbum(bucketId, name) },
+                        onUnbindAlbum = { slideshowViewModel.unbindAlbum() },
+                        onLoadAlbums = { slideshowViewModel.loadAlbums() },
+                        onDismissAlbumPicker = { slideshowViewModel.showAlbumPicker(false) },
                         loadSlideBitmap = { image, w, h ->
                             slideshowViewModel.loadFullImage(image, w, h)
                         },
