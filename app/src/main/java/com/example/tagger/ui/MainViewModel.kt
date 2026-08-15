@@ -5,7 +5,10 @@ import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -17,19 +20,27 @@ import com.example.tagger.core.SensitiveWordChecker
 import com.example.tagger.core.SlideshowManager
 import com.example.tagger.core.TagEditor
 import com.example.tagger.core.WriteResult
+import com.example.tagger.core.radar.ShizukuRadarScanner
 import com.example.tagger.core.smart.SmartReplacer
 import com.example.tagger.data.UserPreferencesRepository
 import com.example.tagger.model.AudioMetadata
 import com.example.tagger.model.ObfuscationMode
 import com.example.tagger.model.ReplacementRule
 import com.example.tagger.model.ScannedAudioItem
+import com.example.tagger.shizuku.ShizukuAccessState
+import com.example.tagger.shizuku.ShizukuFileClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,6 +66,7 @@ data class MainUiState(
     val selectedScannedUris: Set<Uri> = emptySet(),
     val scanPaths: List<String> = emptyList(),  // 用户选择的扫描路径
     val availablePaths: List<ScanPathOption> = emptyList(),  // 可选的路径列表
+    val shizukuAccessState: ShizukuAccessState = ShizukuAccessState.Checking,
     // 处理方案相关
     val showProcessSchemeDialog: Boolean = false,
     val showReplacementRulesSheet: Boolean = false,
@@ -70,7 +82,17 @@ data class MainUiState(
     val showBatchCoverSheet: Boolean = false
 )
 
+/** SAF 扫描时按扩展名识别音频（Telegram 缓存文件 MIME 常缺失） */
+private val SAF_AUDIO_EXTENSIONS = setOf(
+    "mp3", "flac", "m4a", "mp4a", "aac", "ogg", "oga", "opus", "wav", "wma", "mka", "ape", "aiff"
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val TAG = "MainViewModel"
+        private const val SHIZUKU_TELEGRAM_LOCATION = "shizuku://telegram-private-audio"
+    }
 
     private val tagEditor = TagEditor(application)
     private val sensitiveChecker = SensitiveWordChecker(application)
@@ -79,6 +101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val preferencesRepository = UserPreferencesRepository(application)
     private val fileNameProcessor = FileNameProcessor(preferencesRepository)
     private val slideshowManager = SlideshowManager(application)
+    private val shizukuRadarScanner = ShizukuRadarScanner(application)
 
     private val _uiState = MutableStateFlow(MainUiState())
 
@@ -101,6 +124,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 已通过 MediaStore.createWriteRequest() 获得写权限的 URI（内存缓存） */
     private val grantedMediaStoreUris = mutableSetOf<Uri>()
+    private var radarScanJob: Job? = null
+
+    init {
+        ShizukuFileClient.initialize(application)
+        viewModelScope.launch {
+            ShizukuFileClient.state.collect { state ->
+                applyShizukuAccessState(state)
+            }
+        }
+    }
 
     /**
      * 重命名文件，并在 uri 发生变化时同步迁移该歌曲绑定的幻灯片。
@@ -590,6 +623,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             failedItems.add(item.displayName to "需要写权限")
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     failedItems.add(item.displayName to (e.message ?: "未知错误"))
                 }
@@ -1195,9 +1230,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 availablePaths = emptyList()
             )
 
-            // 在后台检测可用路径
+            // 在后台检测可用路径，并对已有 Shizuku 授权执行一次只读能力探针。
             val paths = withContext(Dispatchers.IO) {
-                detectAvailablePaths()
+                val shizukuState = ShizukuFileClient.refreshAndProbe(verifyWrite = false)
+                detectAvailablePaths() +
+                    detectSafTreeOptions() +
+                    listOfNotNull(shizukuPathOption(shizukuState))
             }
 
             _uiState.value = _uiState.value.copy(
@@ -1209,10 +1247,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 用户主动启用 Shizuku；探针会创建并立即删除一个临时文件验证写权限。 */
+    fun requestShizukuAccess() {
+        _uiState.value = _uiState.value.copy(
+            message = "正在连接 Shizuku，并执行 Telegram 目录临时读写探针…"
+        )
+        ShizukuFileClient.requestAccessAndProbe()
+    }
+
+    private fun applyShizukuAccessState(state: ShizukuAccessState) {
+        val current = _uiState.value
+        val withoutShizuku = current.availablePaths.filterNot {
+            it.sourceType == ScanSourceType.SHIZUKU
+        }
+        val option = shizukuPathOption(state)
+        val updatedPaths = if (option != null) withoutShizuku + option else withoutShizuku
+        val updatedSelection = when {
+            option != null && current.showRadarDialog ->
+                (current.scanPaths + SHIZUKU_TELEGRAM_LOCATION).distinct()
+            else -> current.scanPaths - SHIZUKU_TELEGRAM_LOCATION
+        }
+        _uiState.value = current.copy(
+            shizukuAccessState = state,
+            availablePaths = updatedPaths,
+            scanPaths = updatedSelection
+        )
+    }
+
+    private fun shizukuPathOption(state: ShizukuAccessState): ScanPathOption? {
+        if (state !is ShizukuAccessState.Ready) return null
+        return ScanPathOption(
+            path = SHIZUKU_TELEGRAM_LOCATION,
+            displayName = "Telegram 私有目录（Shizuku）",
+            audioCount = 0,
+            isSelected = true,
+            sourceType = ScanSourceType.SHIZUKU
+        )
+    }
+
     /**
      * 关闭雷达扫描对话框
      */
     fun dismissRadarDialog() {
+        radarScanJob?.cancel()
+        radarScanJob = null
         _uiState.value = _uiState.value.copy(
             showRadarDialog = false,
             scannedItems = emptyList(),
@@ -1359,23 +1437,339 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        radarScanJob?.cancel()
+        radarScanJob = viewModelScope.launch {
+            val runningJob = currentCoroutineContext()[Job]
+            try {
+                _uiState.value = _uiState.value.copy(
+                    isScanning = true,
+                    scanProgress = 0f,
+                    scannedItems = emptyList(),
+                    selectedScannedUris = emptySet()
+                )
+
+                val selectedOptions = _uiState.value.availablePaths.filter { it.path in selectedPaths }
+                val (items, scanMessage) = withContext(Dispatchers.IO) {
+                    val fileDirs = selectedOptions
+                        .filter { it.sourceType == ScanSourceType.MEDIA_STORE }
+                        .map { it.path }
+                    val safTrees = selectedOptions
+                        .filter { it.sourceType == ScanSourceType.SAF }
+                        .map { it.path }
+                    val useShizuku = selectedOptions.any { it.sourceType == ScanSourceType.SHIZUKU }
+                    val result = mutableListOf<ScannedAudioItem>()
+                    val notes = mutableListOf<String>()
+                    if (fileDirs.isNotEmpty()) {
+                        result += scanAudioFiles(fileDirs)
+                    }
+                    safTrees.forEach { treeUriString ->
+                        result += scanSafTreeAudio(treeUriString)
+                    }
+                    if (useShizuku) {
+                        try {
+                            val privateResult = shizukuRadarScanner.scan()
+                            result += privateResult.items
+                            if (privateResult.skippedDirectories > 0) {
+                                notes += "${privateResult.skippedDirectories} 个私有子目录无权读取"
+                            }
+                            if (privateResult.truncated) {
+                                notes += "私有目录达到扫描上限，结果已安全截断"
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Shizuku 私有目录扫描失败", e)
+                            notes += "Shizuku 扫描失败：${e.message ?: "未知错误"}"
+                        }
+                    }
+                    result.distinctBy { it.path ?: it.uri.toString() } to
+                        notes.joinToString("；").ifBlank { null }
+                }
+
+                _uiState.value = _uiState.value.copy(
+                    isScanning = false,
+                    scanProgress = 1f,
+                    scannedItems = items,
+                    message = scanMessage ?: if (items.isEmpty()) "未发现符合条件的音频文件" else null
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "雷达扫描失败", e)
+                _uiState.value = _uiState.value.copy(
+                    isScanning = false,
+                    scanProgress = 0f,
+                    message = "雷达扫描失败：${e.message ?: "未知错误"}"
+                )
+            } finally {
+                if (radarScanJob === runningJob) radarScanJob = null
+            }
+        }
+    }
+
+    fun cancelRadarScan() {
+        radarScanJob?.cancel()
+        radarScanJob = null
+        _uiState.value = _uiState.value.copy(
+            isScanning = false,
+            scanProgress = 0f,
+            message = "已取消雷达扫描"
+        )
+    }
+
+    // ==================== SAF 私有目录扫描（拓展扫描） ====================
+    //
+    // MediaStore 不会索引 Android/data 下的应用私有目录（如 Telegram 的
+    // /storage/emulated/0/Android/data/org.telegram.messenger/files/Telegram/），
+    // 因此这类目录必须通过 SAF（OpenDocumentTree）授权后用 DocumentsContract 递归遍历。
+    // 授权关系由系统 persistedUriPermissions 持久化，无需自行存储。
+
+    /**
+     * SAF 授权后回调：刷新雷达扫描的可用路径列表（保持对话框打开）
+     */
+    fun onSafTreeGranted(treeUri: Uri) {
+        Log.d(TAG, "SAF 目录授权成功: $treeUri")
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
+                showRadarDialog = true,
                 isScanning = true,
-                scanProgress = 0f,
                 scannedItems = emptyList(),
-                selectedScannedUris = emptySet()
+                selectedScannedUris = emptySet(),
+                availablePaths = emptyList(),
+                scanPaths = emptyList()
             )
 
-            val items = withContext(Dispatchers.IO) {
-                scanAudioFiles(selectedPaths)
+            val paths = withContext(Dispatchers.IO) {
+                detectAvailablePaths() +
+                    detectSafTreeOptions() +
+                    listOfNotNull(shizukuPathOption(ShizukuFileClient.state.value))
             }
 
             _uiState.value = _uiState.value.copy(
                 isScanning = false,
-                scanProgress = 1f,
-                scannedItems = items
+                availablePaths = paths,
+                scanPaths = paths.map { it.path },
+                message = "已添加私有目录授权"
             )
+        }
+    }
+
+    /**
+     * 从系统持久化授权中检测已授权的 SAF 目录树，生成扫描选项
+     */
+    private suspend fun detectSafTreeOptions(): List<ScanPathOption> {
+        val context = getApplication<Application>()
+        return context.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && DocumentsContract.isTreeUri(it.uri) }
+            .mapNotNull { perm ->
+                try {
+                    val treeUri = perm.uri
+                    ScanPathOption(
+                        path = treeUri.toString(),
+                        displayName = treeUriToDisplayPath(treeUri),
+                        audioCount = listAudioInTree(treeUri, maxFiles = 500).size,
+                        isSelected = true,
+                        sourceType = ScanSourceType.SAF
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "读取 SAF 授权目录失败: ${perm.uri}", e)
+                    null
+                }
+            }
+    }
+
+    /**
+     * 将 tree URI 转为可读路径用于显示
+     * 例如 tree/primary:Android/data/org.telegram.messenger/files/Telegram
+     *  -> Android/data/org.telegram.messenger/files/Telegram
+     */
+    private fun treeUriToDisplayPath(treeUri: Uri): String {
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parts = docId.split(":", limit = 2)
+            when {
+                parts.size == 2 && parts[0] == "primary" -> parts[1].ifEmpty { "内部存储" }
+                parts.size == 2 -> "${parts[0]}/${parts[1]}"
+                else -> docId
+            }
+        } catch (e: Exception) {
+            treeUri.lastPathSegment ?: treeUri.toString()
+        }
+    }
+
+    /** SAF 扫描发现的音频条目（中间结构） */
+    private data class SafAudioEntry(
+        val uri: Uri,
+        val docId: String,
+        val name: String,
+        val size: Long,
+        val isConfirmedAudio: Boolean
+    )
+
+    /**
+     * 递归遍历 SAF 目录树，收集音频文件（BFS，带数量上限防止超大目录卡死）
+     */
+    private suspend fun listAudioInTree(
+        treeUri: Uri,
+        maxFiles: Int = 3_000,
+        maxEntries: Int = 20_000,
+        maxDirectories: Int = 2_000,
+        maxDepth: Int = 32,
+        maxUnknownFormatProbes: Int = 200,
+        timeoutMillis: Long = 30_000L
+    ): List<SafAudioEntry> {
+        val context = getApplication<Application>()
+        val resolver = context.contentResolver
+        val result = mutableListOf<SafAudioEntry>()
+        val dirQueue = ArrayDeque<Pair<String, Int>>()
+        val visitedDirectories = mutableSetOf<String>()
+        dirQueue.add(DocumentsContract.getTreeDocumentId(treeUri) to 0)
+        val startedAt = SystemClock.elapsedRealtime()
+        var entryCount = 0
+        var directoryCount = 0
+        var unknownFormatProbes = 0
+        var stopScan = false
+
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+
+        while (dirQueue.isNotEmpty() && result.size < maxFiles && !stopScan) {
+            currentCoroutineContext().ensureActive()
+            if (entryCount >= maxEntries || directoryCount >= maxDirectories ||
+                SystemClock.elapsedRealtime() - startedAt >= timeoutMillis
+            ) {
+                break
+            }
+            val (dirId, depth) = dirQueue.removeFirst()
+            if (!visitedDirectories.add(dirId)) continue
+            directoryCount++
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+            try {
+                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    while (cursor.moveToNext() && result.size < maxFiles) {
+                        currentCoroutineContext().ensureActive()
+                        entryCount++
+                        if (entryCount > maxEntries ||
+                            SystemClock.elapsedRealtime() - startedAt >= timeoutMillis
+                        ) {
+                            stopScan = true
+                            break
+                        }
+                        val docId = cursor.getString(0) ?: continue
+                        val name = cursor.getString(1) ?: ""
+                        val mime = cursor.getString(2)
+                        val size = cursor.getLong(3)
+
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (depth < maxDepth) dirQueue.add(docId to depth + 1)
+                        } else {
+                            val confirmedAudio = isAudioFile(name, mime)
+                            val shouldProbeUnknown = !confirmedAudio &&
+                                name.substringAfterLast('.', "").isEmpty() &&
+                                unknownFormatProbes < maxUnknownFormatProbes
+                            if (!confirmedAudio && !shouldProbeUnknown) continue
+                            if (shouldProbeUnknown) unknownFormatProbes++
+                            result.add(
+                                SafAudioEntry(
+                                    uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+                                    docId = docId,
+                                    name = name,
+                                    size = size,
+                                    isConfirmedAudio = confirmedAudio
+                                )
+                            )
+                        }
+                    }
+                }
+                if (stopScan) break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "遍历 SAF 目录失败: $dirId", e)
+            }
+        }
+        return result
+    }
+
+    /**
+     * 判断是否为音频文件（MIME 优先，扩展名兜底——Telegram 缓存文件 MIME 常缺失）
+     */
+    private fun isAudioFile(name: String, mime: String?): Boolean {
+        if (mime != null && (mime.startsWith("audio/") || mime == "application/ogg" || mime == "application/x-flac")) {
+            return true
+        }
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in SAF_AUDIO_EXTENSIONS
+    }
+
+    /**
+     * 扫描单个 SAF 授权目录树，转换为 ScannedAudioItem 列表。
+     * 逐个读取时长（用于沿用 >30 秒过滤规则）；读不到时长的文件保留（不误杀）。
+     */
+    private suspend fun scanSafTreeAudio(treeUriString: String): List<ScannedAudioItem> {
+        val context = getApplication<Application>()
+        val treeUri = Uri.parse(treeUriString)
+
+        val entries = try {
+            listAudioInTree(treeUri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "SAF 目录扫描失败: $treeUriString", e)
+            emptyList()
+        }
+
+        return entries.mapNotNull { entry ->
+            var duration = 0L
+            var artist: String? = null
+            var album: String? = null
+            try {
+                MediaMetadataRetriever().use { retriever ->
+                    retriever.setDataSource(context, entry.uri)
+                    duration = retriever.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_DURATION
+                    )?.toLongOrNull() ?: 0L
+                    artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "读取音频时长失败: ${entry.name}")
+                if (!entry.isConfirmedAudio) return@mapNotNull null
+            }
+
+            // 沿用 MediaStore 扫描的 >30 秒过滤；时长未知（0）时保留
+            if (duration in 1..30000) return@mapNotNull null
+
+            ScannedAudioItem(
+                uri = entry.uri,
+                displayName = entry.name.ifEmpty { "未知文件" },
+                artist = artist,
+                album = album,
+                duration = duration,
+                size = entry.size,
+                path = docIdToPseudoPath(entry.docId) ?: entry.uri.toString()
+            )
+        }
+    }
+
+    /**
+     * 将 SAF documentId 转为伪文件路径（与 TagEditor.getFilePathFromUri 的推导规则一致，
+     * 保证雷达结果与已导入列表之间的去重判断成立）
+     * 例如 primary:Android/data/xxx/a.mp3 -> /storage/emulated/0/Android/data/xxx/a.mp3
+     */
+    private fun docIdToPseudoPath(docId: String): String? {
+        val parts = docId.split(":", limit = 2)
+        if (parts.size != 2) return null
+        return if (parts[0] == "primary") {
+            "/storage/emulated/0/${parts[1]}"
+        } else {
+            "/storage/${parts[0]}/${parts[1]}"
         }
     }
 
@@ -1938,13 +2332,28 @@ private enum class PendingWriteAction {
 
 /**
  * 扫描路径选项
+ *
+ * @param path 各扫描来源的稳定位置 ID；具体解释由 [sourceType] 决定。
  */
 data class ScanPathOption(
     val path: String,
     val displayName: String,
     val audioCount: Int = 0,
-    val isSelected: Boolean = false
-)
+    val isSelected: Boolean = false,
+    val sourceType: ScanSourceType = ScanSourceType.MEDIA_STORE
+) {
+    val isSafTree: Boolean
+        get() = sourceType == ScanSourceType.SAF
+
+    val isShizuku: Boolean
+        get() = sourceType == ScanSourceType.SHIZUKU
+}
+
+enum class ScanSourceType {
+    MEDIA_STORE,
+    SAF,
+    SHIZUKU
+}
 
 /**
  * 音频保存事件（替代 LocalBroadcastManager）

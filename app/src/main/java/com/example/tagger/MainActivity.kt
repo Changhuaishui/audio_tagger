@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
@@ -15,6 +16,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
@@ -35,8 +37,15 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // 版本标记 - 用于验证新版本正在运行
-        const val VERSION_TAG = "v0730c_album_slideshow_loaduri_fix"
+        const val VERSION_TAG = "v0815d_private_files_fullscreen"
         private const val TAG = "MainActivity"
+
+        /** 系统外部存储 DocumentsProvider authority */
+        private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
+        /** Telegram 应用内音频目录（雷达拓展扫描的默认深链接位置） */
+        private const val TELEGRAM_AUDIO_DOC_ID =
+            "primary:Android/data/org.telegram.messenger/files/Telegram"
     }
 
     private val viewModel: MainViewModel by viewModels()
@@ -130,6 +139,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * SAF 目录树授权选择器（雷达拓展扫描：Android/data 等私有目录）
+     * 授权成功后持久化权限，并刷新雷达扫描的可用路径列表
+     */
+    private val safFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val persisted = try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+                contentResolver.persistedUriPermissions.any {
+                    it.uri == uri && it.isReadPermission
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "持久化目录授权失败", e)
+                false
+            }
+            if (persisted) {
+                viewModel.onSafTreeGranted(uri)
+            } else {
+                Toast.makeText(this, "目录授权未保存，请改用 Shizuku 扫描", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /**
+     * 打开系统目录选择器，深链接直达 Telegram 私有音频目录。
+     * 注意：原生 Android 13+ 会禁止授权 Android/data，部分国产 ROM（如 HyperOS）放行。
+     */
+    private fun launchSafFolderPicker() {
+        val initialUri = try {
+            DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_AUTHORITY, TELEGRAM_AUDIO_DOC_ID)
+        } catch (e: Exception) {
+            null
+        }
+        try {
+            safFolderPickerLauncher.launch(initialUri)
+        } catch (e: Exception) {
+            Log.e(TAG, "无法打开目录选择器", e)
+            Toast.makeText(this, "无法打开系统目录选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private val mediaStoreWriteLauncher: ActivityResultLauncher<IntentSenderRequest> =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
@@ -174,7 +230,8 @@ class MainActivity : ComponentActivity() {
                     val playerState by playerViewModel.uiState.collectAsState()
                     val slideshowState by slideshowViewModel.uiState.collectAsState()
 
-                    MainScreen(
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        MainScreen(
                         uiState = uiState,
                         videoUiState = videoUiState,
                         playerState = playerState,
@@ -236,6 +293,7 @@ class MainActivity : ComponentActivity() {
                         // 雷达扫描
                         onShowRadarScan = { checkPermissionAndShowRadarScan() },
                         onStartRadarScan = { viewModel.startRadarScan() },
+                        onCancelRadarScan = { viewModel.cancelRadarScan() },
                         onToggleScannedSelection = { viewModel.toggleScannedItemSelection(it) },
                         onSelectAllScanned = { viewModel.selectAllScannedItems() },
                         onDeselectAllScanned = { viewModel.deselectAllScannedItems() },
@@ -243,6 +301,11 @@ class MainActivity : ComponentActivity() {
                         onDismissRadarDialog = { viewModel.dismissRadarDialog() },
                         onToggleScanPath = { viewModel.toggleScanPath(it) },
                         onToggleAllScanPaths = { viewModel.toggleAllScanPaths() },
+                        onAddSafScanFolder = { launchSafFolderPicker() },
+                        onRequestShizukuAccess = { viewModel.requestShizukuAccess() },
+                        onShowPrivateFiles = {
+                            startActivity(Intent(this@MainActivity, PrivateFilesActivity::class.java))
+                        },
                         // 处理方案
                         onShowProcessScheme = { viewModel.showProcessSchemeDialog() },
                         onDismissProcessScheme = { viewModel.dismissProcessSchemeDialog() },
@@ -297,10 +360,11 @@ class MainActivity : ComponentActivity() {
                         loadSlideBitmap = { image, w, h ->
                             slideshowViewModel.loadFullImage(image, w, h)
                         },
-                        loadSlideThumbnail = { image, size ->
-                            slideshowViewModel.loadThumbnail(image, size)
-                        }
-                    )
+                            loadSlideThumbnail = { image, size ->
+                                slideshowViewModel.loadThumbnail(image, size)
+                            }
+                        )
+                    }
                 }
             }
         }
