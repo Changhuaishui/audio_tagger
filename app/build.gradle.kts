@@ -2,6 +2,7 @@ plugins {
     alias(libs.plugins.android.application)
     id("org.jetbrains.kotlin.android")
     alias(libs.plugins.kotlin.compose)
+    id("kotlin-parcelize")
 }
 
 android {
@@ -50,6 +51,8 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
+        buildConfig = true
     }
 }
 
@@ -60,6 +63,15 @@ kotlin {
 }
 
 dependencies {
+    // 应用内无线 ADB：只封装 sync: 目录列举与只读文件流，不开放 shell 命令。
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
+
+    // Shizuku：以 ADB/root 身份访问 Android/data 私有媒体目录
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     // JAudioTagger for audio metadata (MP3, FLAC, OGG, WAV)
     implementation("net.jthink:jaudiotagger:3.0.1")
 

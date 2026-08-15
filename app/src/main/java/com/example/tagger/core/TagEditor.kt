@@ -21,6 +21,7 @@ import com.example.tagger.core.tagwriter.Mp3TagWriter
 import com.example.tagger.core.tagwriter.OggTagWriter
 import com.example.tagger.core.tagwriter.WavTagWriter
 import com.example.tagger.model.AudioMetadata
+import com.example.tagger.shizuku.ShizukuFileProvider
 import com.example.tagger.ui.RenameResult
 import java.io.File
 import java.io.FileOutputStream
@@ -376,6 +377,11 @@ class TagEditor(private val context: Context) {
         return try {
             Log.d(TAG, "Renaming file: $uri -> $newName")
 
+            // Shizuku 私有目录由受限 UserService 完成重命名，并返回新的稳定 content URI。
+            if (ShizukuFileProvider.isShizukuUri(uri)) {
+                return RenameResult.Success(ShizukuFileProvider.rename(uri, newName))
+            }
+
             val filePath = getFilePathFromUri(uri)
 
             // 策略1: 对于 MediaStore Uri，使用 ContentResolver.update()
@@ -430,8 +436,8 @@ class TagEditor(private val context: Context) {
                         Log.e(TAG, "DocumentsContract rename returned null")
                     }
                 } catch (e: SecurityException) {
-                    Log.e(TAG, "Security exception during rename (Fix with AI)", e)
-                    // 继续尝试其他方法
+                    // SAF 文档缺少写入权限：降级到复制+删除策略作为最后尝试
+                    Log.w(TAG, "DocumentsContract rename denied (no write permission), falling back to copy+delete", e)
                 }
             }
 
@@ -550,8 +556,10 @@ class TagEditor(private val context: Context) {
             Log.e(TAG, "RecoverableSecurityException in MediaStore rename - need user permission", e)
             RenameResult.NeedPermission(listOf(uri))
         } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException in MediaStore rename - need user permission", e)
-            null
+            // Scoped Storage 下缺少 MediaStore 写权限：交给权限请求流程处理，
+            // 与上面的 RecoverableSecurityException 保持一致，避免静默失败
+            Log.w(TAG, "SecurityException in MediaStore rename - requesting write permission", e)
+            RenameResult.NeedPermission(listOf(uri))
         } catch (e: Exception) {
             Log.e(TAG, "MediaStore rename failed", e)
             null
@@ -570,6 +578,18 @@ class TagEditor(private val context: Context) {
                         val documentId = DocumentsContract.getDocumentId(uri)
                         if (documentId.startsWith("raw:")) {
                             return documentId.removePrefix("raw:")
+                        }
+                        // 外部存储 DocumentsProvider（SAF 目录树扫描/选择的文件）：
+                        // documentId 形如 primary:Android/data/xxx/a.mp3，可直接推导真实路径
+                        if (uri.authority == "com.android.externalstorage.documents") {
+                            val parts = documentId.split(":", limit = 2)
+                            if (parts.size == 2) {
+                                return if (parts[0] == "primary") {
+                                    "/storage/emulated/0/${parts[1]}"
+                                } else {
+                                    "/storage/${parts[0]}/${parts[1]}"
+                                }
+                            }
                         }
                     }
 
@@ -595,6 +615,10 @@ class TagEditor(private val context: Context) {
      */
     private fun notifyMediaScanner(uri: Uri, filePath: String?) {
         try {
+            if (ShizukuFileProvider.isShizukuUri(uri)) {
+                Log.d(TAG, "跳过 Telegram 私有目录的 MediaScanner 通知：$uri")
+                return
+            }
             // Try to get actual file path if not provided
             val actualPath = filePath ?: getFilePathFromUri(uri)
 
