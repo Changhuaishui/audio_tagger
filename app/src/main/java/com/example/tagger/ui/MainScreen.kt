@@ -105,6 +105,7 @@ fun MainScreen(
     // 雷达扫描
     onShowRadarScan: () -> Unit = {},
     onStartRadarScan: () -> Unit = {},
+    onCancelRadarScan: () -> Unit = {},
     onToggleScannedSelection: (Uri) -> Unit = {},
     onSelectAllScanned: () -> Unit = {},
     onDeselectAllScanned: () -> Unit = {},
@@ -112,6 +113,9 @@ fun MainScreen(
     onDismissRadarDialog: () -> Unit = {},
     onToggleScanPath: (String) -> Unit = {},
     onToggleAllScanPaths: () -> Unit = {},
+    onAddSafScanFolder: () -> Unit = {},
+    onRequestShizukuAccess: () -> Unit = {},
+    onShowPrivateFiles: () -> Unit = {},
     // 处理方案相关
     onShowProcessScheme: () -> Unit = {},
     onDismissProcessScheme: () -> Unit = {},
@@ -322,7 +326,7 @@ fun MainScreen(
                 LargeTopAppBar(
                     title = {
                         Text(
-                            "音乐标签 [v0730c]", // 版本标记 - 幻灯片绑定相册影集图片解码修复（loadUri 过早返回 null）
+                            "音乐标签 [v0815d]", // 版本标记 - Android/data 全屏持久文件管理
                             style = MaterialTheme.typography.displaySmall
                         )
                     },
@@ -373,6 +377,16 @@ fun MainScreen(
                                     },
                                     leadingIcon = {
                                         Icon(Icons.Outlined.Radar, null, tint = AppPrimaryColor)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Android/data 私有文件") },
+                                    onClick = {
+                                        onShowPrivateFiles()
+                                        showAddMenu = false
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.FolderOpen, null, tint = AppPrimaryColor)
                                     }
                                 )
                             }
@@ -745,7 +759,15 @@ fun MainScreen(
             selectedPaths = uiState.scanPaths,
             onTogglePath = onToggleScanPath,
             onToggleAllPaths = onToggleAllScanPaths,
+            onAddSafFolder = onAddSafScanFolder,
+            shizukuAccessState = uiState.shizukuAccessState,
+            onRequestShizukuAccess = onRequestShizukuAccess,
+            onOpenPrivateFiles = {
+                onDismissRadarDialog()
+                onShowPrivateFiles()
+            },
             onStartScan = onStartRadarScan,
+            onCancelScan = onCancelRadarScan,
             onToggleSelection = onToggleScannedSelection,
             onSelectAll = onSelectAllScanned,
             onDeselectAll = onDeselectAllScanned,

@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Radar
@@ -24,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.tagger.model.ScannedAudioItem
+import com.example.tagger.shizuku.ShizukuAccessState
 import com.example.tagger.ui.theme.AppPrimaryColor
 import com.example.tagger.ui.theme.AppleGray1
 import com.example.tagger.ui.theme.AppleGray5
@@ -45,8 +47,13 @@ fun RadarScanDialog(
     selectedPaths: List<String> = emptyList(),
     onTogglePath: (String) -> Unit = {},
     onToggleAllPaths: () -> Unit = {},
+    onAddSafFolder: () -> Unit = {},  // 添加应用私有目录（SAF 授权，如 Telegram）
+    shizukuAccessState: ShizukuAccessState = ShizukuAccessState.Checking,
+    onRequestShizukuAccess: () -> Unit = {},
+    onOpenPrivateFiles: () -> Unit = {},
     // 扫描操作
     onStartScan: () -> Unit,
+    onCancelScan: () -> Unit = {},
     onToggleSelection: (Uri) -> Unit,
     onSelectAll: () -> Unit,
     onDeselectAll: () -> Unit,
@@ -55,7 +62,8 @@ fun RadarScanDialog(
 ) {
     // 判断当前阶段
     val isDetectingPaths = isScanning && availablePaths.isEmpty() && scannedItems.isEmpty()
-    val isPathSelectionPhase = !isScanning && availablePaths.isNotEmpty() && scannedItems.isEmpty()
+    // 即使 MediaStore 当前没有目录，也要保留 Shizuku/SAF 授权入口，避免出现空白弹窗。
+    val isPathSelectionPhase = !isScanning && scannedItems.isEmpty()
     val isScanningFiles = isScanning && availablePaths.isNotEmpty()
     val hasResults = scannedItems.isNotEmpty()
 
@@ -144,12 +152,19 @@ fun RadarScanDialog(
                             PathSelectionList(
                                 paths = availablePaths,
                                 selectedPaths = selectedPaths,
-                                onTogglePath = onTogglePath
+                                onTogglePath = onTogglePath,
+                                onAddSafFolder = onAddSafFolder,
+                                shizukuAccessState = shizukuAccessState,
+                                onRequestShizukuAccess = onRequestShizukuAccess,
+                                onOpenPrivateFiles = onOpenPrivateFiles
                             )
                         }
                         // 扫描文件中
                         isScanningFiles -> {
-                            LoadingState(message = "正在扫描音频文件...")
+                            LoadingState(
+                                message = "正在扫描音频文件...",
+                                onCancel = onCancelScan
+                            )
                         }
                         // 显示扫描结果
                         hasResults -> {
@@ -185,7 +200,7 @@ fun RadarScanDialog(
                             ) {
                                 // 统计信息
                                 val totalAudioCount = availablePaths
-                                    .filter { it.path in selectedPaths }
+                                    .filter { it.path in selectedPaths && !it.isShizuku }
                                     .sumOf { it.audioCount }
                                 Column {
                                     Text(
@@ -194,7 +209,11 @@ fun RadarScanDialog(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        "约 $totalAudioCount 个音频文件",
+                                        if (availablePaths.any { it.path in selectedPaths && it.isShizuku }) {
+                                            "媒体库约 $totalAudioCount 个，私有目录将在扫描时统计"
+                                        } else {
+                                            "约 $totalAudioCount 个音频文件"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = AppleGray1
                                     )
@@ -279,7 +298,7 @@ fun RadarScanDialog(
 }
 
 @Composable
-private fun LoadingState(message: String) {
+private fun LoadingState(message: String, onCancel: (() -> Unit)? = null) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -300,6 +319,13 @@ private fun LoadingState(message: String) {
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface
         )
+
+        if (onCancel != null) {
+            Spacer(modifier = Modifier.height(16.dp))
+            TextButton(onClick = onCancel) {
+                Text("取消扫描", color = AppPrimaryColor)
+            }
+        }
     }
 }
 
@@ -307,7 +333,11 @@ private fun LoadingState(message: String) {
 private fun PathSelectionList(
     paths: List<ScanPathOption>,
     selectedPaths: List<String>,
-    onTogglePath: (String) -> Unit
+    onTogglePath: (String) -> Unit,
+    onAddSafFolder: () -> Unit = {},
+    shizukuAccessState: ShizukuAccessState,
+    onRequestShizukuAccess: () -> Unit,
+    onOpenPrivateFiles: () -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -331,7 +361,165 @@ private fun PathSelectionList(
         }
 
         item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = AppPrimaryColor.copy(alpha = 0.07f)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        "无需 Shizuku：应用内无线 ADB",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        "可浏览 Android/data，分类图片、音频、视频等文件，并安全复制到自选目录。源文件只读。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppleGray1
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onOpenPrivateFiles,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = AppPrimaryColor)
+                    ) {
+                        Text("打开私有文件扫描")
+                    }
+                }
+            }
+        }
+
+        item {
+            ShizukuAccessCard(
+                state = shizukuAccessState,
+                onRequestAccess = onRequestShizukuAccess
+            )
+        }
+
+        // 拓展扫描：添加应用私有目录（如 Telegram 的 Android/data 目录）
+        item {
+            OutlinedButton(
+                onClick = onAddSafFolder,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = AppPrimaryColor
+                )
+            ) {
+                Icon(
+                    Icons.Outlined.CreateNewFolder,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("尝试系统目录授权（部分 ROM）")
+            }
+        }
+
+        item {
+            Text(
+                "Android 13+ 通常会阻止 SAF 选择 Android/data；此入口仅作为 ROM 兼容通道。",
+                style = MaterialTheme.typography.labelSmall,
+                color = AppleGray1,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+
+        item {
             Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ShizukuAccessCard(
+    state: ShizukuAccessState,
+    onRequestAccess: () -> Unit
+) {
+    val title: String
+    val detail: String
+    val actionLabel: String
+    val actionEnabled: Boolean
+    when (state) {
+        ShizukuAccessState.Checking -> {
+            title = "正在检测 Shizuku"
+            detail = "正在检查服务与已有授权…"
+            actionLabel = "检测中"
+            actionEnabled = false
+        }
+        ShizukuAccessState.Connecting -> {
+            title = "正在连接私有目录服务"
+            detail = "首次启动 UserService 可能需要几秒钟。"
+            actionLabel = "连接中"
+            actionEnabled = false
+        }
+        ShizukuAccessState.NotRunning -> {
+            title = "Shizuku 未运行"
+            detail = "请安装并通过无线调试启动 Shizuku，然后返回这里重试。"
+            actionLabel = "重新检测"
+            actionEnabled = true
+        }
+        ShizukuAccessState.PermissionRequired -> {
+            title = "需要 Shizuku 授权"
+            detail = "授权后会在 Telegram 目录创建并立即删除一个临时文件，用于验证读写能力。"
+            actionLabel = "授权并检测"
+            actionEnabled = true
+        }
+        ShizukuAccessState.PermissionDenied -> {
+            title = "Shizuku 授权已拒绝"
+            detail = "请在 Shizuku 的授权应用列表中允许 AudioTagger。"
+            actionLabel = "再次检测"
+            actionEnabled = true
+        }
+        ShizukuAccessState.TargetMissing -> {
+            title = "未找到 Telegram 私有目录"
+            detail = "请先让 Telegram 下载至少一个文件，或确认使用的是 org.telegram.messenger。"
+            actionLabel = "重新检测"
+            actionEnabled = true
+        }
+        is ShizukuAccessState.Ready -> {
+            title = if (state.canWrite) "Shizuku 已就绪（可读写）" else "Shizuku 已就绪（写入待验证）"
+            detail = "uid=${state.uid}，根目录当前 ${state.entryCount} 个直接条目。${state.detail}"
+            actionLabel = if (state.canWrite) "重新检测" else "验证写入"
+            actionEnabled = true
+        }
+        is ShizukuAccessState.Unavailable -> {
+            title = "Shizuku 暂不可用"
+            detail = state.reason
+            actionLabel = "重新检测"
+            actionEnabled = true
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = AppPrimaryColor.copy(alpha = 0.07f)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = AppleGray1
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onRequestAccess,
+                enabled = actionEnabled,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AppPrimaryColor)
+            ) {
+                Text(actionLabel)
+            }
         }
     }
 }
@@ -387,7 +575,7 @@ private fun PathOptionRow(
                 Text(
                     text = option.displayName,
                     style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
+                    maxLines = if (option.isSafTree || option.isShizuku) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -395,10 +583,25 @@ private fun PathOptionRow(
                 Spacer(modifier = Modifier.height(2.dp))
 
                 Text(
-                    text = "${option.audioCount} 个音频文件",
+                    text = if (option.isShizuku) "连接已就绪，扫描时统计" else "${option.audioCount} 个音频文件",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppleGray1
                 )
+            }
+
+            // 私有目录访问来源标识
+            if (option.isSafTree || option.isShizuku) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = AppPrimaryColor.copy(alpha = 0.1f)
+                ) {
+                    Text(
+                        if (option.isShizuku) "Shizuku" else "SAF",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppPrimaryColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
             }
         }
     }
